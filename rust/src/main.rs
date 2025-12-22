@@ -11,6 +11,7 @@ use std::time::Instant;
 #[command(author, version, about, long_about = None)]
 struct Args {
     /// Path to directory to scan
+    #[arg(default_value = ".")]
     path: PathBuf,
 
     /// Number of threads to use (defaults to number of logical CPUs)
