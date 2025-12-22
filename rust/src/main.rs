@@ -5,7 +5,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use walkdir::WalkDir;
 
 /// Fast, parallel directory size summarizer with live output
 #[derive(Parser, Debug)]
@@ -41,21 +40,43 @@ fn humanize(bytes: u128) -> String {
     format!("{:.2} {}", value, units[i])
 }
 
-fn dir_size(path: &Path, follow: bool) -> u128 {
-    let mut total: u128 = 0;
-    let walker = WalkDir::new(path).follow_links(follow);
-    for entry in walker.into_iter().filter_map(Result::ok) {
-        if entry.file_type().is_file() {
-            if let Ok(md) = entry.metadata() {
-                total += md.len() as u128;
+fn dir_size_parallel(path: &Path, follow: bool) -> u128 {
+    // Read the directory; if it fails (permission denied), return 0
+    let entries = match fs::read_dir(path) {
+        Ok(e) => e,
+        Err(_) => return 0,
+    };
+
+    // fs::read_dir returns an iterator, which is serial.
+    // Collecting into a Vec allows Rayon to split the work chunks in parallel.
+    let paths: Vec<_> = entries.filter_map(Result::ok).collect();
+
+    paths.into_par_iter().map(|entry| {
+        // Check metadata
+        let meta = if follow {
+            fs::metadata(entry.path())
+        } else {
+            entry.metadata()
+        };
+
+        match meta {
+            Ok(md) => {
+                if md.is_dir() {
+                    // RECURSION: This allows Rayon to steal this work
+                    dir_size_parallel(&entry.path(), follow)
+                } else {
+                    md.len() as u128
+                }
             }
+            Err(_) => 0,
         }
-    }
-    total
+    }).sum()
 }
 
 fn main() -> io::Result<()> {
     let args = Args::parse();
+
+    // Initialize thread pool manually if requested
     if let Some(t) = args.threads {
         rayon::ThreadPoolBuilder::new()
             .num_threads(t)
@@ -71,6 +92,7 @@ fn main() -> io::Result<()> {
         std::process::exit(1);
     }
 
+    // Initial read of the root folder
     let children: Vec<DirEntry> = fs::read_dir(&root)?
         .filter_map(Result::ok)
         .collect();
@@ -79,19 +101,22 @@ fn main() -> io::Result<()> {
     let output_lock = Mutex::new(());
     let results = Arc::new(Mutex::new(Vec::new()));
 
+    // Top-level parallel loop
     children.par_iter().for_each(|d| {
         let path = d.path();
-        let size = match d.metadata() {
-            Ok(md) => {
-                if md.is_file() {
-                    md.len() as u128
-                } else if md.is_dir() {
-                    dir_size(&path, args.follow)
-                } else {
-                    0
-                }
+        
+        // Calculate size using the new parallel function
+        let size = if let Ok(md) = d.metadata() {
+            if md.is_file() {
+                md.len() as u128
+            } else if md.is_dir() {
+                // Call the new recursive function
+                dir_size_parallel(&path, args.follow)
+            } else {
+                0
             }
-            Err(_) => 0,
+        } else {
+            0
         };
 
         {
@@ -100,7 +125,6 @@ fn main() -> io::Result<()> {
         }
 
         {
-            // live output with mutex to avoid mixed printing
             let _lock = output_lock.lock().unwrap();
             println!("{:<12} {:>12} {}", size, humanize(size), path.display());
         }
