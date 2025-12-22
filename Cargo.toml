@@ -1,0 +1,11 @@
+[package]
+name = "dheft"
+version = "0.1.0"
+description = "A deft (skillful & quick) directory sizing tool."
+authors = ["lonelymous"]
+edition = "2025"
+
+[dependencies]
+walkdir = "2.3"
+rayon = "1.7"
+clap = { version = "4.3", features = ["derive"] }
